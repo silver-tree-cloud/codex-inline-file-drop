@@ -167,6 +167,12 @@ internal static class Installation
     public const string WorkerName = "CodexInlineDrop.exe";
     public const string WatcherName = "CodexInlineDropWatcher.exe";
 
+    public static bool IsInstalledProgram(string executable, string directory, string program)
+    {
+        return !String.IsNullOrEmpty(directory) &&
+            String.Equals(executable, Path.Combine(directory, program), StringComparison.OrdinalIgnoreCase);
+    }
+
     public static string ReadValue(string name)
     {
         using (RegistryKey key = Registry.CurrentUser.OpenSubKey(RegistryPath))
@@ -397,7 +403,7 @@ internal sealed class SetupWindow : Form
     public SetupWindow()
     {
         CodexLocation codex = CodexLocation.Detect();
-        Text = "Codex 句中文件拖放 v3 安装";
+        Text = "Codex 句中文件拖放 v3.2 安装";
         Icon = SystemIcons.Application;
         Font = new Font("Microsoft YaHei UI", 10F);
         AutoScaleMode = AutoScaleMode.Dpi;
@@ -424,14 +430,15 @@ internal sealed class SetupWindow : Form
                     destination.Text = picker.SelectedPath;
             }
         };
-        status.Text = "安装后，辅助程序会跟随 Codex 桌面窗口打开和关闭。";
-        status.Bounds = new Rectangle(25, 174, 560, 34);
+        status.Text = "安装后，辅助程序会跟随 Codex 桌面窗口在后台运行。";
+        status.Bounds = new Rectangle(25, 174, 560, 44);
         install.Text = "安装";
         install.Bounds = new Rectangle(476, 222, 110, 35);
         install.Click += delegate
         {
-            Run(() => Installation.InstallTo(Installation.ValidateDirectory(destination.Text)),
-                "已安装。Codex 打开时，辅助程序会自动启动。");
+            if (Run(() => Installation.InstallTo(Installation.ValidateDirectory(destination.Text)),
+                "已安装。"))
+                Close();
         };
         uninstall.Text = "卸载现有版本";
         uninstall.Enabled = Installation.ReadValue("InstallDirectory") != null;
@@ -441,20 +448,22 @@ internal sealed class SetupWindow : Form
         Controls.AddRange(new Control[] { title, detected, folderLabel, destination, browse, status, install, uninstall });
     }
 
-    private void Run(Action action, string success)
+    private bool Run(Action action, string success)
     {
         try
         {
             UseWaitCursor = true;
             action();
             status.Text = success;
+            return true;
         }
         catch (Exception error)
         {
             if (!(error is IOException || error is UnauthorizedAccessException || error is SecurityException ||
                 error is ArgumentException || error is NotSupportedException))
                 throw;
-            MessageBox.Show(this, error.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            status.Text = error.Message;
+            return false;
         }
         finally
         {

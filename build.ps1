@@ -10,6 +10,8 @@ if (-not (Test-Path -LiteralPath $compiler)) {
 
 $source = Join-Path $PSScriptRoot 'InlineDrop.cs'
 $managedInstall = Join-Path $PSScriptRoot 'ManagedInstall.cs'
+$composerLocator = Join-Path $PSScriptRoot 'ComposerLocator.cs'
+$wpf = Join-Path (Split-Path -Parent $compiler) 'WPF'
 $manifest = Join-Path $PSScriptRoot 'InlineDrop.manifest'
 $program = Join-Path $PSScriptRoot 'CodexInlineDrop.exe'
 $compilerArgs = @(
@@ -22,8 +24,12 @@ $compilerArgs = @(
     "/out:$program"
     '/r:System.Windows.Forms.dll'
     '/r:System.Drawing.dll'
+    "/r:$(Join-Path $wpf 'UIAutomationClient.dll')"
+    "/r:$(Join-Path $wpf 'UIAutomationTypes.dll')"
+    "/r:$(Join-Path $wpf 'WindowsBase.dll')"
     $source
     $managedInstall
+    $composerLocator
 )
 & $compiler @compilerArgs
 if ($LASTEXITCODE -ne 0) {

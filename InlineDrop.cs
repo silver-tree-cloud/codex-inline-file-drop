@@ -9,6 +9,7 @@ using System.Net;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 
 internal static class Program
@@ -21,14 +22,19 @@ internal static class Program
 
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
-        if (args.SequenceEqual(new[] { "--watch" }))
+        string installDirectory = args.Length == 0 ? Installation.ReadValue("InstallDirectory") : null;
+        if (args.SequenceEqual(new[] { "--watch" }) ||
+            Installation.IsInstalledProgram(Application.ExecutablePath, installDirectory, Installation.WatcherName))
             return Installation.RunWatcher();
-        if (!args.SequenceEqual(new[] { "--managed" }))
+        if (!args.SequenceEqual(new[] { "--managed" }) &&
+            !Installation.IsInstalledProgram(Application.ExecutablePath, installDirectory, Installation.WorkerName))
         {
             Application.Run(new SetupWindow());
             return 0;
         }
 
+        if (Native.FindCodexWindow(IntPtr.Zero, true) == IntPtr.Zero)
+            return 0;
         bool first;
         using (var mutex = new Mutex(true, Installation.WorkerMutex, out first))
         {
@@ -66,15 +72,23 @@ internal sealed class ControlWindow : Form
     private bool exit;
     private long dropGraceUntil;
     private readonly EventWaitHandle shutdown;
-    private bool opening = true;
     private long absentSince = -1;
     private RegionSelector activeSelector;
+    private Task<Rectangle> inputScan;
+    private IntPtr scannedWindow;
+    private Rectangle scannedClient;
+    private uint scannedDpi;
+    private IntPtr observedWindow;
+    private bool automaticLocated;
+    private bool manualOverride;
+    private int missingScans;
 
     public ControlWindow(EventWaitHandle shutdown)
     {
         this.shutdown = shutdown;
-        Text = "Codex 句中文件拖放 v3";
+        Text = "Codex 句中文件拖放 v3.2";
         Icon = SystemIcons.Application;
+        ShowInTaskbar = false;
         Font = new Font("Microsoft YaHei UI", 10F);
         ClientSize = new Size(494, 270);
         FormBorderStyle = FormBorderStyle.FixedDialog;
@@ -95,7 +109,7 @@ internal sealed class ControlWindow : Form
             Location = new Point(24, 62),
             Size = new Size(448, 42)
         };
-        bind.Text = "框选 Codex 输入框";
+        bind.Text = "手动框选输入框";
         bind.Location = new Point(24, 111);
         bind.Size = new Size(192, 36);
         bind.Click += BindTarget;
@@ -110,14 +124,15 @@ internal sealed class ControlWindow : Form
         };
         useFullPath.Location = new Point(24, 162);
         useFullPath.Size = new Size(450, 26);
-        status.Text = "等待框选。请把 Codex 切到要使用的对话。";
+        status.Text = "正在自动识别 Codex 输入框。";
         status.Location = new Point(24, 204);
         status.Size = new Size(446, 49);
         Controls.AddRange(new Control[] { title, instructions, bind, hide, useFullPath, status });
 
         var menu = new ContextMenuStrip();
         menu.Items.Add("打开设置", null, delegate { OpenSettings(); });
-        menu.Items.Add("重新框选输入框", null, BindTarget);
+        menu.Items.Add("自动识别输入框", null, delegate { ResumeAutomaticDetection(); });
+        menu.Items.Add("手动框选输入框", null, BindTarget);
         menu.Items.Add("退出本次", null, delegate { ExitWorker(); });
         tray.Icon = Icon;
         tray.Text = Text;
@@ -155,18 +170,74 @@ internal sealed class ControlWindow : Form
         if (bounds.IsEmpty || activeSelector != null)
             return;
 
-        if (opening || (target != null && target.Window != hwnd))
+        if (observedWindow != hwnd)
         {
-            opening = false;
-            target = Target.FromSaved(hwnd, bounds, Installation.ReadValue("Calibration"));
-            if (target != null && drag.Start())
-            {
-                status.Text = "已恢复上次框选的输入区。";
-                return;
-            }
-            target = null;
-            OpenSettings();
+            observedWindow = hwnd;
+            ResumeAutomaticDetection();
         }
+        if (pending != null || dropWindow.Visible)
+            return;
+
+        Rectangle previous = target == null ? Rectangle.Empty : target.CurrentRegion();
+        if (manualOverride && !previous.IsEmpty)
+            return;
+        manualOverride = false;
+        if (previous.IsEmpty)
+            target = null;
+
+        uint dpi = Native.GetDpiForWindow(hwnd);
+        if (inputScan != null)
+        {
+            if (!inputScan.IsCompleted)
+                return;
+            Rectangle result = inputScan.Status == TaskStatus.RanToCompletion ? inputScan.Result : Rectangle.Empty;
+            inputScan = null;
+            if (scannedWindow == hwnd && scannedClient == bounds && scannedDpi == dpi)
+                ApplyDetection(hwnd, bounds, previous, result);
+        }
+        scannedWindow = hwnd;
+        scannedClient = bounds;
+        scannedDpi = dpi;
+        inputScan = Task.Run(() => ComposerLocator.Locate(hwnd, bounds, dpi, previous));
+    }
+
+    private void ApplyDetection(IntPtr hwnd, Rectangle bounds, Rectangle previous, Rectangle result)
+    {
+        if (!result.IsEmpty && drag.Start())
+        {
+            if (target == null || previous != result)
+                target = new Target(hwnd, bounds, result);
+            automaticLocated = true;
+            missingScans = 0;
+            status.Text = "已自动识别当前 Codex 输入框。";
+            return;
+        }
+
+        if (automaticLocated)
+            target = null;
+        if (missingScans < 3)
+        {
+            missingScans++;
+            if (!automaticLocated && missingScans == 3)
+            {
+                Target saved = Target.FromSaved(hwnd, bounds, Installation.ReadValue("Calibration"));
+                if (saved != null && drag.Start())
+                    target = saved;
+            }
+        }
+        status.Text = target != null ? "已使用上次手动框选的输入区。" :
+            "等待识别输入框。如有需要，可手动框选。";
+    }
+
+    private void ResumeAutomaticDetection()
+    {
+        manualOverride = false;
+        automaticLocated = false;
+        missingScans = 0;
+        target = null;
+        // A scan already in flight may be for the previous layout.
+        scannedWindow = IntPtr.Zero;
+        status.Text = "正在自动识别 Codex 输入框。";
     }
 
     private void ExitWorker()
@@ -222,10 +293,10 @@ internal sealed class ControlWindow : Form
                     return;
                 }
                 target = new Target(hwnd, bounds, selector.Selection);
+                manualOverride = true;
                 status.Text = Installation.TrySaveValue("Calibration", target.Serialize())
                     ? "已就绪。若调整窗口大小或改变输入框位置，请重新框选。"
                     : "已就绪。Windows 未能保存这次框选。";
-                tray.ShowBalloonTip(2000, Text, "拖放已启用。把文件从资源管理器拖到标记的输入区。", ToolTipIcon.Info);
                 Native.SetForegroundWindow(hwnd);
             }
         }
@@ -297,7 +368,7 @@ internal sealed class ControlWindow : Form
             return;
         if (paths.Sum(path => (long)path.Length + 3) >= 4950)
         {
-            ShowStatus("文件路径总长度过长，请分批拖入。");
+            status.Text = "文件路径总长度过长，请分批拖入。";
             return;
         }
         pending = new PendingPaste(target, point, paths, useFullPath.Checked);
@@ -311,7 +382,7 @@ internal sealed class ControlWindow : Form
             request.Target != target || !request.Target.CurrentRegion().Contains(request.Point) ||
             Native.RootAt(request.Point) != request.Target.Window)
         {
-            ShowStatus("插入已取消。请再次拖到输入框中需要插入的位置。");
+            status.Text = "插入已取消。请再次拖到输入框中需要插入的位置。";
             return;
         }
 
@@ -320,7 +391,7 @@ internal sealed class ControlWindow : Form
             // Send a single queued move/click at the original release point.
             if (!Target.CloseEnough(request.Point, Cursor.Position) || !Native.ClickAt(request.Point))
             {
-                ShowStatus("未能聚焦 Codex 输入框。请重新拖放。");
+                status.Text = "未能聚焦 Codex 输入框。请重新拖放。";
                 return;
             }
             request.CaretClickQueued = true;
@@ -330,7 +401,7 @@ internal sealed class ControlWindow : Form
         }
         if (Native.GetForegroundWindow() != request.Target.Window)
         {
-            ShowStatus("未能聚焦 Codex 输入框。请先点一下输入框，再重新拖放。");
+            status.Text = "未能聚焦 Codex 输入框。请先点一下输入框，再重新拖放。";
             return;
         }
 
@@ -345,14 +416,14 @@ internal sealed class ControlWindow : Form
                 Native.GetClipboardSequenceNumber() != clipboardSequence || !Native.Paste())
             {
                 RestoreClipboard();
-                ShowStatus("未能插入。请确认 Codex 输入框仍在前台，再重新拖放。");
+                status.Text = "未能插入。请确认 Codex 输入框仍在前台，再重新拖放。";
             }
         }
         catch (ExternalException)
         {
             RestoreClipboard();
             previousClipboard = null;
-            ShowStatus("剪贴板正被其他程序占用。请稍后重新拖放。");
+            status.Text = "剪贴板正被其他程序占用。请稍后重新拖放。";
         }
     }
 
@@ -372,20 +443,13 @@ internal sealed class ControlWindow : Form
         }
         catch (ExternalException)
         {
-            ShowStatus("未能恢复原剪贴板。");
+            status.Text = "未能恢复原剪贴板。";
         }
         finally
         {
             clipboardSequence = 0;
             previousClipboard = null;
         }
-    }
-
-    private void ShowStatus(string message)
-    {
-        status.Text = message;
-        if (!Visible)
-            tray.ShowBalloonTip(2500, Text, message, ToolTipIcon.Info);
     }
 
     private void OpenSettings()
@@ -866,6 +930,9 @@ internal static class Native
                 }
             }
         }
+        IntPtr foreground = GetForegroundWindow();
+        if (matches.Contains(foreground))
+            return foreground;
         return matches.Contains(preferred) ? preferred : matches.FirstOrDefault();
     }
 
@@ -1001,6 +1068,10 @@ internal static class SelfTest
                 "120,800,600,50,580,600,60").IsEmpty, "Ignoring out-of-bounds calibration");
             Require(Installation.WatcherCommand(@"E:\One Folder\CodexInlineDropWatcher.exe") ==
                 "\"E:\\One Folder\\CodexInlineDropWatcher.exe\" --watch", "Windows logon command quoting");
+            Require(Installation.IsInstalledProgram(@"E:\One Folder\CodexInlineDrop.exe", @"e:\one folder",
+                Installation.WorkerName), "Installed binary opens silently");
+            Require(!Installation.IsInstalledProgram(@"E:\Downloads\CodexInlineDrop.exe", @"E:\One Folder",
+                Installation.WorkerName), "Downloaded installer still opens setup");
             int starts = 0;
             var watcher = new LaunchOnOpen(() => { starts++; return starts > 1; });
             watcher.Observe(false, 0);
@@ -1016,6 +1087,12 @@ internal static class SelfTest
             watcher.Observe(false, 6600);
             watcher.Observe(true, 7100);
             Require(starts == 3, "Restart when Codex reopens");
+            var editor = new Rectangle(1179, 1262, 1069, 60);
+            var toolbar = new[] { new Rectangle(1173, 1334, 43, 42), new Rectangle(2211, 1334, 43, 42) };
+            Require(ComposerLocator.HasComposerToolbar(editor, toolbar, 144), "Composer toolbar at 150% scaling");
+            Require(!ComposerLocator.HasComposerToolbar(editor, toolbar.Take(1), 144), "Rejecting unrelated editor");
+            Require(!ComposerLocator.HasComposerToolbar(editor, toolbar.Select(button =>
+                new Rectangle(button.X, button.Y - 120, button.Width, button.Height)), 144), "Rejecting toolbar above editor");
             Require(Native.InputSize == (IntPtr.Size == 8 ? 40 : 28), "SendInput ABI");
             return 0;
         }
